@@ -1,0 +1,993 @@
+<!--
+BYOC Logs Cluster Sizing Calculator
+Self-contained HTML/React artifact. When using this skill, copy this file's
+contents into a React artifact (.jsx) — strip the surrounding HTML wrapper
+and use the SizingCalculator component as the default export.
+
+Or serve as-is as an HTML artifact in environments that support raw HTML.
+
+If you see a console error about loading this file:// URL from a frame: browsers
+treat each file:// document as an opaque origin; embedded previews (iframe) plus
+file:// often break. Serve over HTTP from the repo root (folder that contains assets/):
+  python3 -m http.server 8765
+Then open http://localhost:8765/ , http://localhost:8765/calculator.html , or http://localhost:8765/assets/calculator.html
+(404 or blank at /calculator.html meant the file was only under assets/ — repo root now has a redirect stub.)
+
+Sources: https://docs.datadoghq.com/byoc-logs/operate/sizing/
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BYOC Logs Cluster Sizing Calculator</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f8fafc; }
+  .num-input::-webkit-inner-spin-button { display: none; }
+  .print-header-only { display: none; }
+  @media print {
+    .no-print { display: none !important; }
+    .print-header-only { display: block !important; }
+    body { background: #fff !important; }
+    #print-root { max-width: none !important; padding: 0 !important; }
+    .print-break-before { break-before: page; }
+    .avoid-break { break-inside: avoid; page-break-inside: avoid; }
+    a[href^="http"]::after { content: ""; }
+  }
+</style>
+</head>
+<body>
+<div id="file-origin-hint" class="no-print" style="display:none;margin:0;padding:10px 16px;background:#fef3c7;border-bottom:1px solid #f59e0b;color:#78350f;font-size:13px;line-height:1.45;">
+  <strong>file:// origin:</strong> Embedded browser previews and some scripts treat <code>file:</code> URLs as isolated security origins, which can trigger &quot;Unsafe attempt to load URL… from frame&quot; and break the page. Serve over HTTP from the <strong>repo root</strong> (the folder that contains <code>assets/</code>): <code>cd</code> there, run <code>python3 -m http.server 8765</code>, then open <code>http://localhost:8765/</code>, <code>http://localhost:8765/calculator.html</code> (redirect), or <code>http://localhost:8765/assets/calculator.html</code>. A 404 usually means the server was started in the wrong directory.
+</div>
+<script>
+(function () {
+  if (location.protocol === "file:") {
+    var el = document.getElementById("file-origin-hint");
+    if (el) el.style.display = "block";
+  }
+})();
+</script>
+<div id="root"></div>
+<script type="text/babel">
+
+// ============================================================================
+// Sizing constants — sourced from Datadog BYOC Logs sizing docs
+// ============================================================================
+
+const INDEXER_MB_PER_VCPU = 5;
+const RAM_GB_PER_VCPU = 4;
+const SMALL_CLUSTER_OVERHEAD_VCPU = 8;   // Control Plane + Metastore (x2) + Janitor at small scale
+const SMALL_CLUSTER_OVERHEAD_RAM = 16;
+const LARGE_CLUSTER_OVERHEAD_VCPU = 16;  // doubled at 50+ TB/day
+const LARGE_CLUSTER_OVERHEAD_RAM = 32;
+const LARGE_CLUSTER_THRESHOLD_TB = 50;
+const POSTGRES_SMALL_VCPU = 1;
+const POSTGRES_SMALL_RAM = 4;
+const POSTGRES_LARGE_VCPU = 4;
+const POSTGRES_LARGE_RAM = 16;
+const MIN_INDEXER_DISK_GB = 250;
+
+const POSTURE = {
+  lean:         { multiplier: 1.15, label: "Lean",         desc: "Minimal headroom. Cost-optimized; expect to resize on growth." },
+  balanced:     { multiplier: 1.40, label: "Balanced",     desc: "Comfortable headroom for normal growth and minor surprises." },
+  conservative: { multiplier: 1.75, label: "Conservative", desc: "Significant headroom. Best for unpredictable or regulated workloads." },
+};
+
+const QUERY_PROFILE = {
+  term:        { searcherMultiplier: 1.5, ramPerVcpu: 4, label: "Term-heavy",       desc: "Mostly filter/search queries (status:error, message:exception)." },
+  balanced:    { searcherMultiplier: 2.0, ramPerVcpu: 4, label: "Balanced",         desc: "Mix of term queries and aggregations." },
+  aggregation: { searcherMultiplier: 2.5, ramPerVcpu: 6, label: "Aggregation-heavy", desc: "Analytics, group-by, dashboard-driven workloads." },
+};
+
+const HELM_TIERS = [
+  { name: "large",   vcpu: 2,  ram: 8 },
+  { name: "xlarge",  vcpu: 4,  ram: 16 },
+  { name: "2xlarge", vcpu: 8,  ram: 32 },
+  { name: "4xlarge", vcpu: 16, ram: 64 },
+  { name: "6xlarge", vcpu: 24, ram: 96 },
+  { name: "8xlarge", vcpu: 32, ram: 128 },
+];
+
+const CLOUD_INSTANCES = {
+  aws_graviton: {
+    label: "AWS (Graviton)",
+    indexers: { large: "c7g.large", xlarge: "c7g.xlarge", "2xlarge": "c7g.2xlarge", "4xlarge": "c7g.4xlarge", "6xlarge": "c7g.8xlarge*", "8xlarge": "c7g.8xlarge" },
+    postgresSmall: "db.t4g.medium",
+    postgresLarge: "db.m7g.xlarge",
+    disk: "gp3, 250 GB+, 3000 IOPS baseline",
+    objectStorage: "S3 (Intelligent-Tiering for >30d retention)",
+  },
+  aws_x86: {
+    label: "AWS (x86)",
+    indexers: { large: "c7i.large", xlarge: "c7i.xlarge", "2xlarge": "c7i.2xlarge", "4xlarge": "c7i.4xlarge", "6xlarge": "c7i.8xlarge*", "8xlarge": "c7i.8xlarge" },
+    postgresSmall: "db.t4g.medium (Graviton) or db.m7i.large (x86)",
+    postgresLarge: "db.m7i.xlarge",
+    disk: "gp3, 250 GB+, 3000 IOPS baseline",
+    objectStorage: "S3 (Intelligent-Tiering for >30d retention)",
+  },
+  azure: {
+    label: "Azure",
+    indexers: { large: "Standard_D2as_v5", xlarge: "Standard_D4as_v5", "2xlarge": "Standard_D8as_v5", "4xlarge": "Standard_D16as_v5", "6xlarge": "Standard_D32as_v5*", "8xlarge": "Standard_D32as_v5" },
+    postgresSmall: "Azure Database for PostgreSQL Flexible Server, Standard_D2as_v5",
+    postgresLarge: "Azure Database for PostgreSQL Flexible Server, Standard_D4as_v5",
+    disk: "Premium SSD v2 or P15, 256 GB",
+    objectStorage: "Blob Storage (Hot or Cool tier)",
+  },
+  gcp: {
+    label: "GCP",
+    indexers: { large: "c4-standard-2", xlarge: "c4-standard-4", "2xlarge": "c4-standard-8", "4xlarge": "c4-standard-16", "6xlarge": "c4-standard-32*", "8xlarge": "c4-standard-32" },
+    postgresSmall: "Cloud SQL for PostgreSQL, db-custom-2-4096",
+    postgresLarge: "Cloud SQL for PostgreSQL, db-custom-4-16384",
+    disk: "Hyperdisk Balanced or pd-ssd, 250 GB",
+    objectStorage: "Cloud Storage (Standard or Nearline)",
+  },
+};
+
+/** Illustrative on-demand USD/hr (US-style defaults, not a quote). Last reviewed: 2026-05-07 */
+const ILLUSTRATIVE_HOURLY_USD = {
+  "c7g.large": 0.041, "c7g.xlarge": 0.082, "c7g.2xlarge": 0.164, "c7g.4xlarge": 0.328, "c7g.8xlarge": 0.656,
+  "c7i.large": 0.045, "c7i.xlarge": 0.089, "c7i.2xlarge": 0.178, "c7i.4xlarge": 0.356, "c7i.8xlarge": 0.712,
+  "Standard_D2as_v5": 0.048, "Standard_D4as_v5": 0.096, "Standard_D8as_v5": 0.192, "Standard_D16as_v5": 0.384, "Standard_D32as_v5": 0.768,
+  "c4-standard-2": 0.05, "c4-standard-4": 0.10, "c4-standard-8": 0.20, "c4-standard-16": 0.40, "c4-standard-32": 0.80,
+  "__per_vcpu_hr__": 0.022,
+};
+
+const POSTGRES_ILLUSTRATIVE_HOURLY_USD = {
+  aws_small: 0.052, aws_large: 0.34,
+  azure_small: 0.095, azure_large: 0.38,
+  gcp_small: 0.072, gcp_large: 0.42,
+};
+
+const PRICING_LAST_REVIEWED = "2026-05-07";
+
+function normalizeIndexerSku(raw) {
+  if (!raw) return "";
+  return raw.replace(/\*$/, "").split(" or ")[0].replace(/.*,\s*/, "").trim();
+}
+
+function hourlyForIndexerSku(sku) {
+  if (ILLUSTRATIVE_HOURLY_USD[sku] != null) return ILLUSTRATIVE_HOURLY_USD[sku];
+  const m = sku.match(/(\d+)$/);
+  if (m) {
+    const v = parseInt(m[1], 10);
+    if (v > 0) return v * ILLUSTRATIVE_HOURLY_USD.__per_vcpu_hr__;
+  }
+  return ILLUSTRATIVE_HOURLY_USD.__per_vcpu_hr__ * 8;
+}
+
+function postgresHourlyKey(cloud, isLarge) {
+  if (cloud === "aws_graviton" || cloud === "aws_x86") return isLarge ? "aws_large" : "aws_small";
+  if (cloud === "azure") return isLarge ? "azure_large" : "azure_small";
+  return isLarge ? "gcp_large" : "gcp_small";
+}
+
+// ============================================================================
+// Sizing math
+// ============================================================================
+
+function calculateSizing(inputs) {
+  const { dailyTB, peakMultiplier, posture, queryProfile, retentionDays, compressionRatio, framing } = inputs;
+
+  const sustainedMBs = (dailyTB * 1_000_000) / 86_400;
+  const peakMBs = sustainedMBs * peakMultiplier;
+  const isLargeCluster = dailyTB >= LARGE_CLUSTER_THRESHOLD_TB;
+
+  // Different framings determine what we size against
+  let sizingTarget; // MB/s the cluster needs to handle
+  if (framing === "input_padding") {
+    sizingTarget = peakMBs;
+  } else {
+    // capacity_headroom: size against sustained, headroom emerges from pod count
+    sizingTarget = sustainedMBs;
+  }
+
+  const rawIndexerVcpus = sizingTarget / INDEXER_MB_PER_VCPU;
+  const sizedIndexerVcpus = rawIndexerVcpus * POSTURE[posture].multiplier;
+
+  const indexerTier = pickTier(sizedIndexerVcpus);
+  const indexerThroughputPods = Math.max(1, Math.ceil(sizedIndexerVcpus / indexerTier.vcpu));
+  const indexerPodCount = indexerThroughputPods + 1; // N+1 HA
+
+  const sizedSearcherVcpus = sizedIndexerVcpus * QUERY_PROFILE[queryProfile].searcherMultiplier;
+  const searcherTier = pickTier(sizedSearcherVcpus);
+  const searcherThroughputPods = Math.max(1, Math.ceil(sizedSearcherVcpus / searcherTier.vcpu));
+  const searcherPodCount = searcherThroughputPods + 1;
+
+  const highScale = isHighScale(indexerThroughputPods, searcherThroughputPods);
+
+  const indexerTotalVcpu = indexerPodCount * indexerTier.vcpu;
+  const indexerTotalRam = indexerPodCount * indexerTier.ram;
+  const searcherTotalVcpu = searcherPodCount * searcherTier.vcpu;
+  const searcherTotalRam = searcherPodCount * searcherTier.ram;
+
+  // Capacity-headroom outputs: what's the realized capacity, and what's the headroom against sustained?
+  const indexerCapacityMBs = indexerThroughputPods * indexerTier.vcpu * INDEXER_MB_PER_VCPU;
+  const headroomFactor = indexerCapacityMBs / sustainedMBs;
+
+  const overheadVcpu = isLargeCluster ? LARGE_CLUSTER_OVERHEAD_VCPU : SMALL_CLUSTER_OVERHEAD_VCPU;
+  const overheadRam = isLargeCluster ? LARGE_CLUSTER_OVERHEAD_RAM : SMALL_CLUSTER_OVERHEAD_RAM;
+  const postgresVcpu = isLargeCluster ? POSTGRES_LARGE_VCPU : POSTGRES_SMALL_VCPU;
+  const postgresRam = isLargeCluster ? POSTGRES_LARGE_RAM : POSTGRES_SMALL_RAM;
+
+  const totalVcpu = indexerTotalVcpu + searcherTotalVcpu + overheadVcpu + postgresVcpu;
+  const totalRam = indexerTotalRam + searcherTotalRam + overheadRam + postgresRam;
+  const totalDisk = indexerPodCount * MIN_INDEXER_DISK_GB;
+
+  const objectStorageGB = dailyTB * 1000 * retentionDays * compressionRatio;
+  const objectStorageTB = objectStorageGB / 1000;
+
+  return {
+    sustainedMBs, peakMBs, isLargeCluster,
+    rawIndexerVcpus, sizedIndexerVcpus,
+    indexerTier, indexerPodCount, indexerThroughputPods, indexerTotalVcpu, indexerTotalRam,
+    indexerCapacityMBs, headroomFactor,
+    sizedSearcherVcpus, searcherTier, searcherPodCount, searcherThroughputPods, searcherTotalVcpu, searcherTotalRam,
+    overheadVcpu, overheadRam, postgresVcpu, postgresRam,
+    totalVcpu, totalRam, totalDisk,
+    objectStorageGB, objectStorageTB,
+    highScale,
+  };
+}
+
+function pickTier(targetVcpus) {
+  // Goal: pick the smallest tier where pod count lands in the 4-6 sweet spot.
+  // For small clusters (where even 'large' overshoots), we'll naturally use 2-3 pods.
+  // For huge clusters (where even 8xlarge undershoots), we cap at 8xlarge — caller detects the high-scale regime.
+  for (const tier of HELM_TIERS) {
+    const pods = targetVcpus / tier.vcpu;
+    if (pods >= 4 && pods <= 6) return tier;
+    if (pods < 4) return tier; // small cluster — use this tier with fewer pods
+  }
+  return HELM_TIERS[HELM_TIERS.length - 1]; // 8xlarge ceiling — high-scale regime
+}
+
+function isHighScale(indexerPods, searcherPods) {
+  // Flag the high-scale regime: more than 8 pods per role, or 16+ total throughput pods
+  return indexerPods > 8 || searcherPods > 8;
+}
+
+// ============================================================================
+// BOM & cost helpers
+// ============================================================================
+
+function buildBomRows(sizing, cloud) {
+  const ci = CLOUD_INSTANCES[cloud];
+  const idxSku = ci.indexers[sizing.indexerTier.name];
+  const srhSku = ci.indexers[sizing.searcherTier.name];
+  const pgSku = sizing.isLargeCluster ? ci.postgresLarge : ci.postgresSmall;
+  return [
+    { role: "Indexers", qty: sizing.indexerPodCount, helm: sizing.indexerTier.name, sku: idxSku, vcpu: sizing.indexerTotalVcpu, ramGb: sizing.indexerTotalRam, diskGb: `${MIN_INDEXER_DISK_GB} GB × ${sizing.indexerPodCount} = ${sizing.totalDisk} GB` },
+    { role: "Searchers", qty: sizing.searcherPodCount, helm: sizing.searcherTier.name, sku: srhSku, vcpu: sizing.searcherTotalVcpu, ramGb: sizing.searcherTotalRam, diskGb: "—" },
+    { role: "Supporting services", qty: "—", helm: "—", sku: "Control Plane + Metastore (×2) + Janitor", vcpu: sizing.overheadVcpu, ramGb: sizing.overheadRam, diskGb: "—" },
+    { role: "PostgreSQL (Multi-AZ)", qty: 1, helm: "—", sku: pgSku, vcpu: sizing.postgresVcpu, ramGb: sizing.postgresRam, diskGb: "per provider" },
+    { role: "Object storage", qty: "—", helm: "—", sku: ci.objectStorage, vcpu: "—", ramGb: "—", diskGb: `${sizing.objectStorageTB.toFixed(2)} TB est.` },
+  ];
+}
+
+function computeMonthlyCosts(sizing, submitted, cost) {
+  const hours = Math.max(1, cost.hoursPerMonth);
+  const mult = Math.max(0.01, cost.discountMultiplier);
+  const cloud = submitted.cloud;
+  const ci = CLOUD_INSTANCES[cloud];
+  const idxSku = normalizeIndexerSku(ci.indexers[sizing.indexerTier.name]);
+  const srhSku = normalizeIndexerSku(ci.indexers[sizing.searcherTier.name]);
+  const parseHr = (raw, fallback) => {
+    if (raw === "" || raw == null) return fallback;
+    const v = parseFloat(raw);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const idxHr = parseHr(cost.overrideIndexerHr, hourlyForIndexerSku(idxSku)) * mult;
+  const srhHr = parseHr(cost.overrideSearcherHr, hourlyForIndexerSku(srhSku)) * mult;
+  const pgKey = postgresHourlyKey(cloud, sizing.isLargeCluster);
+  const pgHr = parseHr(cost.overridePostgresHr, POSTGRES_ILLUSTRATIVE_HOURLY_USD[pgKey] || 0.1) * mult;
+  const spSup = parseFloat(cost.supportPerVcpuHr);
+  const supportHr = (Number.isFinite(spSup) && spSup >= 0 ? spSup : 0.045) * mult;
+  const ebsGbMo = parseFloat(cost.ebsUsdPerGbMo) || 0.08;
+  const objTbMo = parseFloat(cost.objectUsdPerTbMo) || 23;
+
+  const lines = [];
+  let computeSub = 0, storageSub = 0, dbSub = 0, objSub = 0;
+
+  const idxCompute = sizing.indexerPodCount * idxHr * hours;
+  lines.push({ label: `Compute — Indexers (${sizing.indexerPodCount} × ${idxSku})`, monthly: idxCompute, category: "compute" });
+  computeSub += idxCompute;
+
+  const srhCompute = sizing.searcherPodCount * srhHr * hours;
+  lines.push({ label: `Compute — Searchers (${sizing.searcherPodCount} × ${srhSku})`, monthly: srhCompute, category: "compute" });
+  computeSub += srhCompute;
+
+  const supCompute = sizing.overheadVcpu * supportHr * hours;
+  lines.push({ label: `Compute — Supporting (${sizing.overheadVcpu} vCPU equiv. @ $${supportHr.toFixed(3)}/vCPU-hr)`, monthly: supCompute, category: "compute" });
+  computeSub += supCompute;
+
+  const pgMonthly = 2 * pgHr * hours;
+  lines.push({ label: `Managed Postgres (Multi-AZ ~2× ${pgKey} illustrative)`, monthly: pgMonthly, category: "db" });
+  dbSub += pgMonthly;
+
+  const ebsMonthly = sizing.totalDisk * ebsGbMo;
+  lines.push({ label: `Indexer block storage (${sizing.totalDisk} GB × $${ebsGbMo}/GB-mo)`, monthly: ebsMonthly, category: "storage" });
+  storageSub += ebsMonthly;
+
+  const objMonthly = sizing.objectStorageTB * objTbMo;
+  lines.push({ label: `Object storage (~${sizing.objectStorageTB.toFixed(2)} TB × $${objTbMo}/TB-mo)`, monthly: objMonthly, category: "object" });
+  objSub += objMonthly;
+
+  const total = computeSub + storageSub + dbSub + objSub;
+  return { lines, computeSub, storageSub, dbSub, objSub, total, idxHr, srhHr, pgHr, supportHr, idxSku, srhSku };
+}
+
+// ============================================================================
+// Summary text (clipboard) + structured copy for render
+// ============================================================================
+
+function generateSummaryPlainText(s, inp, cloud, audience) {
+  const customer = inp.customerName || "[Customer]";
+  const cloudInfo = CLOUD_INSTANCES[cloud];
+  const postureInfo = POSTURE[inp.posture];
+  const postgres = s.isLargeCluster ? cloudInfo.postgresLarge : cloudInfo.postgresSmall;
+
+  if (audience === "customer") {
+    const highScaleNote = s.highScale ? `
+
+⚠ This deployment is in the high-scale regime. The numbers above are a reasonable starting point, but at this volume we recommend engaging Datadog architects before finalizing the architecture. At this scale, multi-cluster sharding (splitting log streams across separate BYOC deployments) and dedicated searcher pools for different query workloads are typically more effective than a single large cluster.` : "";
+
+    const headroomNote = inp.framing === "capacity_headroom"
+      ? `\n\nThe indexer tier provides ~${s.headroomFactor.toFixed(1)}x capacity headroom over your sustained ingestion rate (${s.sustainedMBs.toFixed(0)} MB/s sustained → ${s.indexerCapacityMBs.toFixed(0)} MB/s capacity), leaving room for typical traffic peaks and growth.`
+      : "";
+
+    return `BYOC Logs Cluster Sizing — ${customer}
+
+Recommended cluster for ${inp.dailyTB} TB/day of log volume:
+
+• Indexers: ${s.indexerPodCount} pods (Helm tier: ${s.indexerTier.name}) — ${cloudInfo.indexers[s.indexerTier.name]}
+• Searchers: ${s.searcherPodCount} pods (Helm tier: ${s.searcherTier.name}) — ${cloudInfo.indexers[s.searcherTier.name]}
+   Note: searcher count is a starting point; actual need depends on query workload. Monitor and adjust.
+• Supporting services: ${s.overheadVcpu} vCPU / ${s.overheadRam} GB RAM (Control Plane, Metastore, Janitor)
+• PostgreSQL: ${postgres}, Multi-AZ enabled
+• Object storage: ~${s.objectStorageTB.toFixed(1)} TB at ${inp.retentionDays}-day retention (${(1/inp.compressionRatio).toFixed(1)}x compression assumed)
+
+Total compute footprint: ${s.totalVcpu} vCPU / ${s.totalRam} GB RAM, plus ${s.totalDisk} GB of network-attached SSD for indexer working storage.${headroomNote}${highScaleNote}
+
+Reference: https://docs.datadoghq.com/byoc-logs/operate/sizing/`;
+  }
+
+  const framingMath = inp.framing === "capacity_headroom"
+    ? `THE MATH (capacity-headroom framing)
+• Sustained: ${s.sustainedMBs.toFixed(1)} MB/s (sized against this, not peak)
+• Indexer throughput pods: ${s.indexerThroughputPods} × ${s.indexerTier.name}
+• Realized capacity: ${s.indexerThroughputPods} × ${s.indexerTier.vcpu} × 5 = ${s.indexerCapacityMBs.toFixed(0)} MB/s
+• Headroom factor: ${s.headroomFactor.toFixed(2)}x sustained
+• +1 indexer pod for N+1 HA → ${s.indexerPodCount} total indexer pods`
+    : `THE MATH (input-padding framing)
+• Sustained: ${s.sustainedMBs.toFixed(1)} MB/s × ${inp.peakMultiplier}x peak = ${s.peakMBs.toFixed(1)} MB/s peak
+• Raw indexer vCPUs: ${s.peakMBs.toFixed(1)} ÷ 5 = ${s.rawIndexerVcpus.toFixed(2)}
+• After ${postureInfo.multiplier}x ${postureInfo.label.toLowerCase()} posture: ${s.sizedIndexerVcpus.toFixed(2)} vCPUs
+• Indexer pods: ${s.indexerPodCount} × ${s.indexerTier.name} (${s.indexerTier.vcpu} vCPU / ${s.indexerTier.ram} GB) — incl. +1 for N+1 HA`;
+
+  return `BYOC Logs Cluster Sizing — ${customer} [INTERNAL]
+
+INPUTS
+• Daily volume: ${inp.dailyTB} TB/day → ${s.sustainedMBs.toFixed(1)} MB/s sustained
+${inp.framing === "input_padding" ? `• Peak multiplier: ${inp.peakMultiplier}x → ${s.peakMBs.toFixed(1)} MB/s peak\n• Sizing posture: ${postureInfo.label} (${postureInfo.multiplier}x)\n` : `• Posture: ${postureInfo.label} (${postureInfo.multiplier}x baseline applied)\n`}• Query workload: ${QUERY_PROFILE[inp.queryProfile].label}
+• Cloud: ${cloudInfo.label}
+• Retention: ${inp.retentionDays} days, ${(1/inp.compressionRatio).toFixed(1)}x compression assumed
+
+${framingMath}
+• Searcher vCPUs (${QUERY_PROFILE[inp.queryProfile].searcherMultiplier}x indexer baseline): ${s.sizedSearcherVcpus.toFixed(2)} → ${s.searcherPodCount} × ${s.searcherTier.name}
+   ⚠ Searcher count is the doc's conservative baseline. Real-world deployments often run at 0.5–1x indexer pod count once query patterns are observed. Frame to customer as "start here and monitor."
+
+RECOMMENDATION
+• Indexers: ${s.indexerPodCount} × ${cloudInfo.indexers[s.indexerTier.name]} (${s.indexerTotalVcpu} vCPU / ${s.indexerTotalRam} GB total)
+• Searchers: ${s.searcherPodCount} × ${cloudInfo.indexers[s.searcherTier.name]} (${s.searcherTotalVcpu} vCPU / ${s.searcherTotalRam} GB total) — STARTING POINT
+• Supporting services: ${s.overheadVcpu} vCPU / ${s.overheadRam} GB${s.isLargeCluster ? " (scaled for >50 TB/day cluster)" : ""}
+• Postgres: ${postgres}${s.isLargeCluster ? " (scaled)" : ""} + Multi-AZ
+• Indexer disk: ${s.totalDisk} GB total (${MIN_INDEXER_DISK_GB} GB per pod), ${cloudInfo.disk}
+• Object storage: ~${s.objectStorageTB.toFixed(1)} TB at ${inp.retentionDays}-day retention (compression ratio ${inp.compressionRatio})
+
+TOTALS: ${s.totalVcpu} vCPU / ${s.totalRam} GB RAM / ${s.totalDisk} GB SSD
+
+HELM CHART REFERENCES
+• Indexer config: helm-charts/cloudprem/values.yaml#L299
+• Searcher config: helm-charts/cloudprem/values.yaml#L153
+• Control Plane: helm-charts/cloudprem/values.yaml#L538
+• Metastore: helm-charts/cloudprem/values.yaml#L450
+• Janitor: helm-charts/cloudprem/values.yaml#L622
+• Sizing tier definitions: helm-charts/cloudprem/sizing-map.yaml
+• Repo: https://github.com/DataDog/helm-charts/tree/main/charts/cloudprem
+
+RISKS & GOTCHAS
+${s.highScale ? "• ⚠ HIGH-SCALE REGIME — pod count exceeds 8 per role at the 8xlarge ceiling. Don't sell this as a one-cluster solution. Push for an architect call to discuss multi-cluster sharding by service/team, dedicated searcher pools, and storage tiering. The numbers here are defensible as a 'rough order of magnitude' but should not be the final architecture.\n" : ""}${inp.queryProfile === "aggregation" ? "• Aggregation-heavy workload — searchers are sized 2.5x indexers and may need RAM bumps if concurrent dashboard load is high.\n" : ""}${inp.posture === "lean" ? "• Lean posture leaves little headroom — flag this if the customer's volume is uncertain or growing.\n" : ""}${inp.peakMultiplier >= 2 && inp.framing === "input_padding" ? "• High peak multiplier — confirm with customer whether spikes are real or hypothetical before final sizing.\n" : ""}• Searcher count is the biggest source of overspend. Real-world practice is 0.5–1x indexers, not 2x. Position to customer as a starting point with monitoring.
+• WAL is not replicated. Push hard against ephemeral SSDs unless customer explicitly accepts the tradeoff (some practitioners do at scale, given Datadog's ingestion replay).
+• Cross-AZ traffic is the main hidden cost driver — keep cluster single-region, multi-AZ.
+• Doc reference: https://docs.datadoghq.com/byoc-logs/operate/sizing/`;
+}
+
+// ============================================================================
+// UI
+// ============================================================================
+
+function App() {
+  const initialForm = {
+    dailyTB: 5, peakMultiplier: 1.5, posture: "balanced", queryProfile: "balanced",
+    retentionDays: 30, compressionRatio: 0.15, cloud: "aws_graviton", customerName: "",
+  };
+  const [draft, setDraft] = React.useState(() => ({ ...initialForm }));
+  const [submitted, setSubmitted] = React.useState(() => ({ ...initialForm }));
+  const [view, setView] = React.useState("helm");
+  const [audience, setAudience] = React.useState("internal");
+  const [framing, setFraming] = React.useState("capacity_headroom");
+  const [costOpen, setCostOpen] = React.useState(false);
+  const [cost, setCost] = React.useState({
+    regionLabel: "US East (illustrative)",
+    hoursPerMonth: 730,
+    discountMultiplier: 1,
+    ebsUsdPerGbMo: 0.08,
+    objectUsdPerTbMo: 23,
+    supportPerVcpuHr: 0.045,
+    overrideIndexerHr: "",
+    overrideSearcherHr: "",
+    overridePostgresHr: "",
+  });
+
+  const draftSizingPreview = calculateSizing({ ...draft, framing });
+  const sizing = calculateSizing({ ...submitted, framing });
+  const hasPendingChanges = JSON.stringify(draft) !== JSON.stringify(submitted);
+  const cloud = submitted.cloud;
+
+  const setDraftField = (key, val) => setDraft(d => ({ ...d, [key]: val }));
+  const applySubmit = () => setSubmitted({ ...draft });
+
+  const handlePrint = () => window.print();
+
+  return (
+    <div className="max-w-7xl mx-auto p-6">
+      <header className="mb-6 no-print">
+        <h1 className="text-3xl font-bold text-slate-900">BYOC Logs Cluster Sizing Calculator</h1>
+        <p className="text-slate-600 mt-1">
+          Sizing recommendations based on{" "}
+          <a href="https://docs.datadoghq.com/byoc-logs/operate/sizing/" className="text-purple-600 underline" target="_blank" rel="noreferrer">
+            Datadog's BYOC Logs sizing guidance
+          </a>.
+        </p>
+      </header>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Inputs */}
+        <div className="lg:col-span-1 bg-white rounded-lg shadow-sm border border-slate-200 p-5 space-y-5 no-print">
+          <h2 className="text-lg font-semibold text-slate-900 border-b pb-2">Inputs</h2>
+          {hasPendingChanges && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+              You have unsaved input changes. Click <strong>Generate sizing</strong> to refresh results, BOM, costs, and summary.
+            </div>
+          )}
+
+          <Field label="Customer name (optional)">
+            <input type="text" value={draft.customerName} onChange={e => setDraftField("customerName", e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm" placeholder="e.g., Acme Corp" />
+          </Field>
+
+          <Field label="Daily log volume (TB/day)" hint={`Sustained (draft): ${draftSizingPreview.sustainedMBs.toFixed(1)} MB/s`}>
+            <input type="number" min="0.1" step="0.1" value={draft.dailyTB} onChange={e => setDraftField("dailyTB", parseFloat(e.target.value) || 0)}
+              className="num-input w-full px-3 py-2 border border-slate-300 rounded-md text-sm" />
+          </Field>
+
+          <Field label={`Peak multiplier (${draft.peakMultiplier.toFixed(2)}x)`} hint={`Peak (draft): ${draftSizingPreview.peakMBs.toFixed(1)} MB/s`}>
+            <input type="range" min="1" max="3" step="0.1" value={draft.peakMultiplier} onChange={e => setDraftField("peakMultiplier", parseFloat(e.target.value))} className="w-full" />
+            <div className="flex justify-between text-xs text-slate-500 mt-1"><span>Flat (1x)</span><span>Diurnal (1.5x)</span><span>Spiky (3x)</span></div>
+          </Field>
+
+          <Field label="Sizing posture">
+            <div className="space-y-2">
+              {Object.entries(POSTURE).map(([key, p]) => (
+                <label key={key} className={`flex items-start p-2 border rounded-md cursor-pointer ${draft.posture === key ? "border-purple-500 bg-purple-50" : "border-slate-200"}`}>
+                  <input type="radio" checked={draft.posture === key} onChange={() => setDraftField("posture", key)} className="mt-1 mr-2" />
+                  <div>
+                    <div className="text-sm font-medium">{p.label} <span className="text-slate-500 font-normal">({p.multiplier}x)</span></div>
+                    <div className="text-xs text-slate-600">{p.desc}</div>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </Field>
+
+          <Field label="Query workload profile">
+            <select value={draft.queryProfile} onChange={e => setDraftField("queryProfile", e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm">
+              {Object.entries(QUERY_PROFILE).map(([key, q]) => <option key={key} value={key}>{q.label}</option>)}
+            </select>
+            <div className="text-xs text-slate-600 mt-1">{QUERY_PROFILE[draft.queryProfile].desc}</div>
+          </Field>
+
+          <Field label="Cloud provider">
+            <select value={draft.cloud} onChange={e => setDraftField("cloud", e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm">
+              {Object.entries(CLOUD_INSTANCES).map(([key, c]) => <option key={key} value={key}>{c.label}</option>)}
+            </select>
+          </Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Retention (days)">
+              <input type="number" min="1" value={draft.retentionDays} onChange={e => setDraftField("retentionDays", parseInt(e.target.value, 10) || 1)}
+                className="num-input w-full px-3 py-2 border border-slate-300 rounded-md text-sm" />
+            </Field>
+            <Field label="Compression ratio">
+              <input type="number" min="0.05" max="1" step="0.05" value={draft.compressionRatio} onChange={e => setDraftField("compressionRatio", parseFloat(e.target.value) || 0.2)}
+                className="num-input w-full px-3 py-2 border border-slate-300 rounded-md text-sm" />
+            </Field>
+          </div>
+
+          <CostAssumptionsPanel cost={cost} setCost={setCost} open={costOpen} setOpen={setCostOpen} />
+
+          <button type="button" onClick={applySubmit}
+            className="w-full py-2.5 rounded-md text-white font-medium bg-purple-600 hover:bg-purple-700 shadow-sm">
+            Generate sizing
+          </button>
+        </div>
+
+        {/* Results */}
+        <div id="print-root" className="lg:col-span-2 space-y-4">
+          <div className="print-header-only mb-4 avoid-break">
+            <h1 className="text-2xl font-bold text-slate-900">BYOC Logs Cluster Sizing</h1>
+            <p className="text-sm text-slate-600">Generated {new Date().toLocaleString()} · {cost.regionLabel}</p>
+            <p className="text-sm text-slate-700 mt-1">Inputs: {submitted.dailyTB} TB/day · {CLOUD_INSTANCES[submitted.cloud].label} · {POSTURE[submitted.posture].label} · {QUERY_PROFILE[submitted.queryProfile].label}</p>
+          </div>
+
+          <div className="flex flex-wrap gap-2 justify-end no-print avoid-break">
+            <button type="button" onClick={handlePrint} className="px-3 py-1.5 text-sm bg-slate-800 text-white hover:bg-slate-900 rounded-md">
+              Print / Save as PDF
+            </button>
+            <span className="text-xs text-slate-500 self-center">Use the print dialog and choose &quot;Save as PDF&quot;.</span>
+          </div>
+          {/* View toggles — apply to last submitted sizing without re-submit */}
+          <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-4 space-y-3 no-print">
+            <div className="flex flex-wrap gap-3 justify-between items-center">
+              <Toggle options={[{ k: "capacity_headroom", l: "Capacity-headroom" }, { k: "input_padding", l: "Input-padding" }]} value={framing} onChange={setFraming} />
+              <Toggle options={[{ k: "internal", l: "Internal (SE)" }, { k: "customer", l: "Customer-facing" }]} value={audience} onChange={setAudience} />
+            </div>
+            <div className="flex flex-wrap gap-3 justify-between items-center">
+              <Toggle options={[{ k: "helm", l: "Helm tier view" }, { k: "raw", l: "Raw vCPU/RAM view" }]} value={view} onChange={setView} />
+              <div className="text-xs text-slate-500 italic">
+                {framing === "capacity_headroom"
+                  ? "Sizing against sustained rate; headroom shown explicitly."
+                  : "Sizing against peak × posture multiplier (doc-style)."}
+              </div>
+            </div>
+          </div>
+
+          <BillOfMaterials sizing={sizing} cloud={cloud} />
+
+          <CostResultsTable sizing={sizing} submitted={submitted} cost={cost} />
+
+          {/* Capacity headroom display (only in capacity_headroom mode) */}
+          {framing === "capacity_headroom" && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 avoid-break">
+              <h3 className="text-sm font-semibold text-emerald-900 mb-2">Capacity headroom</h3>
+              <div className="grid grid-cols-3 gap-3 text-sm">
+                <div>
+                  <div className="text-emerald-700 text-xs uppercase">Sustained</div>
+                  <div className="text-lg font-semibold">{sizing.sustainedMBs.toFixed(0)} MB/s</div>
+                </div>
+                <div>
+                  <div className="text-emerald-700 text-xs uppercase">Indexer capacity</div>
+                  <div className="text-lg font-semibold">{sizing.indexerCapacityMBs.toFixed(0)} MB/s</div>
+                </div>
+                <div>
+                  <div className="text-emerald-700 text-xs uppercase">Headroom</div>
+                  <div className="text-lg font-semibold">{sizing.headroomFactor.toFixed(2)}x</div>
+                </div>
+              </div>
+              <div className="text-xs text-emerald-800 mt-2">
+                {sizing.headroomFactor < 1.5 && "Tight headroom — consider scaling up if you expect peaks above 1.5x sustained."}
+                {sizing.headroomFactor >= 1.5 && sizing.headroomFactor < 2.5 && "Reasonable headroom for typical diurnal patterns and growth."}
+                {sizing.headroomFactor >= 2.5 && "Generous headroom — consider scaling down if cost is a priority."}
+              </div>
+            </div>
+          )}
+
+          {/* High-scale callout */}
+          {sizing.highScale && (
+            <div className="bg-amber-50 border-l-4 border-amber-500 rounded-md p-4 avoid-break">
+              <div className="flex items-start">
+                <div className="text-amber-600 font-bold mr-2">⚠</div>
+                <div>
+                  <h3 className="text-sm font-semibold text-amber-900">High-scale regime — engage Datadog architects</h3>
+                  <p className="text-sm text-amber-800 mt-1">
+                    This volume produces more than 8 throughput pods at the 8xlarge ceiling. The numbers below are a
+                    reasonable starting point, but at this scale you should consider <strong>multi-cluster sharding</strong>{" "}
+                    (splitting log streams across separate BYOC deployments), <strong>dedicated searcher pools</strong> for
+                    different query workloads, and a deliberate <strong>object storage tiering strategy</strong>.
+                    Recommend engaging Datadog architects before finalizing.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Headline */}
+          <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-5 avoid-break">
+            <h2 className="text-xl font-semibold text-slate-900 mb-3">Recommendation at a glance</h2>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <Stat label="Total vCPU" value={sizing.totalVcpu} />
+              <Stat label="Total RAM" value={`${sizing.totalRam} GB`} />
+              <Stat label="Indexer disk" value={`${sizing.totalDisk} GB`} />
+              <Stat label="Object storage" value={`${sizing.objectStorageTB.toFixed(1)} TB`} hint={`${submitted.retentionDays}d × ${submitted.compressionRatio}`} />
+            </div>
+          </div>
+
+          {/* Indexers */}
+          <ComponentCard title="Indexers" subtitle="Receive logs from Agents, build splits, write to object storage">
+            {view === "helm" ? (
+              <Row label="Pods" value={`${sizing.indexerPodCount} × ${sizing.indexerTier.name} (incl. +1 for N+1 HA)`} />
+            ) : (
+              <Row label="Pods" value={`${sizing.indexerPodCount} pods @ ${sizing.indexerTier.vcpu} vCPU / ${sizing.indexerTier.ram} GB each`} />
+            )}
+            <Row label="Total" value={`${sizing.indexerTotalVcpu} vCPU / ${sizing.indexerTotalRam} GB RAM`} />
+            <Row label="Disk per pod" value={`${MIN_INDEXER_DISK_GB} GB network-attached SSD`} />
+            <Row label="Cloud instance" value={CLOUD_INSTANCES[cloud].indexers[sizing.indexerTier.name]} />
+          </ComponentCard>
+
+          {/* Searchers */}
+          <ComponentCard title="Searchers" subtitle="Starting point — workload-dependent; monitor and adjust">
+            {view === "helm" ? (
+              <Row label="Pods" value={`${sizing.searcherPodCount} × ${sizing.searcherTier.name} (incl. +1 for N+1 HA)`} />
+            ) : (
+              <Row label="Pods" value={`${sizing.searcherPodCount} pods @ ${sizing.searcherTier.vcpu} vCPU / ${sizing.searcherTier.ram} GB each`} />
+            )}
+            <Row label="Total" value={`${sizing.searcherTotalVcpu} vCPU / ${sizing.searcherTotalRam} GB RAM`} />
+            <Row label="Cloud instance" value={CLOUD_INSTANCES[cloud].indexers[sizing.searcherTier.name]} />
+            <div className="text-xs text-slate-600 italic mt-2 pt-2 border-t border-slate-100">
+              Searcher need depends on query patterns. Real-world deployments often run leaner once observed.
+              Start here, monitor CPU/memory via the CloudPrem dashboard, and scale based on actual query latency.
+            </div>
+          </ComponentCard>
+
+          {/* Other services */}
+          <ComponentCard title="Supporting services" subtitle={sizing.isLargeCluster ? "Scaled-up for >50 TB/day clusters" : "Control Plane, Metastore (×2), Janitor, Postgres"}>
+            <Row label="Fixed overhead" value={`${sizing.overheadVcpu} vCPU / ${sizing.overheadRam} GB RAM${sizing.isLargeCluster ? " (scaled)" : ""}`} />
+            <Row label="Postgres" value={`${sizing.postgresVcpu} vCPU / ${sizing.postgresRam} GB RAM, Multi-AZ enabled`} />
+            <Row label="Postgres instance" value={sizing.isLargeCluster ? CLOUD_INSTANCES[cloud].postgresLarge : CLOUD_INSTANCES[cloud].postgresSmall} />
+            <Row label="Object storage" value={CLOUD_INSTANCES[cloud].objectStorage} />
+          </ComponentCard>
+
+          <SummaryBlock sizing={sizing} inputs={{ ...submitted, framing }} cloud={cloud} audience={audience} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CostAssumptionsPanel({ cost, setCost, open, setOpen }) {
+  const u = (k, v) => setCost(c => ({ ...c, [k]: v }));
+  return (
+    <div className="border border-slate-200 rounded-md overflow-hidden">
+      <button type="button" onClick={() => setOpen(!open)} className="w-full text-left px-3 py-2 text-sm font-medium bg-slate-50 hover:bg-slate-100 text-slate-800 flex justify-between items-center">
+        <span>Cost assumptions (illustrative USD)</span>
+        <span className="text-slate-500">{open ? "−" : "+"}</span>
+      </button>
+      {open && (
+        <div className="p-3 space-y-3 text-xs border-t border-slate-200 bg-white">
+          <p className="text-slate-600">Defaults are <strong>not quotes</strong>. Last reviewed: {PRICING_LAST_REVIEWED}. Override hourly rates only if you have current SKUs.</p>
+          <Field label="Region / pricing note">
+            <input value={cost.regionLabel} onChange={e => u("regionLabel", e.target.value)} className="w-full px-2 py-1 border rounded text-sm" />
+          </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Hours / month">
+              <input type="number" min="1" value={cost.hoursPerMonth} onChange={e => u("hoursPerMonth", parseInt(e.target.value, 10) || 730)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+            <Field label="Discount mult. (1 = none)">
+              <input type="number" min="0.01" max="2" step="0.01" value={cost.discountMultiplier} onChange={e => u("discountMultiplier", parseFloat(e.target.value) || 1)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+            <Field label="Indexer EBS $/GB-mo">
+              <input type="number" min="0" step="0.01" value={cost.ebsUsdPerGbMo} onChange={e => u("ebsUsdPerGbMo", parseFloat(e.target.value) || 0)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+            <Field label="Object storage $/TB-mo">
+              <input type="number" min="0" step="1" value={cost.objectUsdPerTbMo} onChange={e => u("objectUsdPerTbMo", parseFloat(e.target.value) || 0)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+            <Field label="Support $/vCPU-hr (equiv.)">
+              <input type="number" min="0" step="0.001" value={cost.supportPerVcpuHr} onChange={e => u("supportPerVcpuHr", parseFloat(e.target.value) || 0)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+          </div>
+          <div className="grid grid-cols-1 gap-2">
+            <Field label="Override indexer $/hr (blank = table)">
+              <input value={cost.overrideIndexerHr} onChange={e => u("overrideIndexerHr", e.target.value)} className="w-full px-2 py-1 border rounded text-sm" placeholder="e.g. 0.35" />
+            </Field>
+            <Field label="Override searcher $/hr (blank = table)">
+              <input value={cost.overrideSearcherHr} onChange={e => u("overrideSearcherHr", e.target.value)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+            <Field label="Override Postgres $/hr (blank = table)">
+              <input value={cost.overridePostgresHr} onChange={e => u("overridePostgresHr", e.target.value)} className="w-full px-2 py-1 border rounded text-sm" />
+            </Field>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BillOfMaterials({ sizing, cloud }) {
+  const rows = buildBomRows(sizing, cloud);
+  return (
+    <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-5 avoid-break">
+      <h3 className="text-base font-semibold text-slate-900 mb-3">Bill of materials (hardware)</h3>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm border-collapse">
+          <thead>
+            <tr className="border-b border-slate-200 text-left text-slate-600">
+              <th className="py-2 pr-2">Role</th>
+              <th className="py-2 pr-2">Qty</th>
+              <th className="py-2 pr-2">Helm tier</th>
+              <th className="py-2 pr-2">Cloud SKU / description</th>
+              <th className="py-2 pr-2">vCPU</th>
+              <th className="py-2 pr-2">RAM (GB)</th>
+              <th className="py-2">Disk / object</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i} className="border-b border-slate-100">
+                <td className="py-2 pr-2 font-medium text-slate-900">{r.role}</td>
+                <td className="py-2 pr-2">{r.qty}</td>
+                <td className="py-2 pr-2">{r.helm}</td>
+                <td className="py-2 pr-2 text-slate-700">{r.sku}</td>
+                <td className="py-2 pr-2">{r.vcpu}</td>
+                <td className="py-2 pr-2">{r.ramGb}</td>
+                <td className="py-2">{r.diskGb}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function CostResultsTable({ sizing, submitted, cost }) {
+  const est = computeMonthlyCosts(sizing, submitted, cost);
+  const fmt = (n) => n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+  return (
+    <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-5 avoid-break print-break-before">
+      <h3 className="text-base font-semibold text-slate-900 mb-1">Illustrative monthly cost (USD)</h3>
+      <p className="text-xs text-slate-600 mb-3">{cost.regionLabel} · {cost.hoursPerMonth} h/mo · discount ×{cost.discountMultiplier} · rates last reviewed {PRICING_LAST_REVIEWED}</p>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm border-collapse">
+          <thead>
+            <tr className="border-b border-slate-200 text-left text-slate-600">
+              <th className="py-2 pr-2">Line item</th>
+              <th className="py-2 text-right">Monthly (USD)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {est.lines.map((line, i) => (
+              <tr key={i} className="border-b border-slate-100">
+                <td className="py-2 pr-2 text-slate-700">{line.label}</td>
+                <td className="py-2 text-right font-medium">{fmt(line.monthly)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="mt-3 space-y-1 text-sm border-t border-slate-200 pt-3">
+        <div className="flex justify-between"><span className="text-slate-600">Compute subtotal</span><span className="font-medium">{fmt(est.computeSub)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-600">Block storage subtotal</span><span className="font-medium">{fmt(est.storageSub)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-600">Object storage subtotal</span><span className="font-medium">{fmt(est.objSub)}</span></div>
+        <div className="flex justify-between"><span className="text-slate-600">Managed DB subtotal</span><span className="font-medium">{fmt(est.dbSub)}</span></div>
+        <div className="flex justify-between text-base font-semibold text-slate-900 pt-2 border-t border-slate-200">
+          <span>Grand total (monthly)</span><span>{fmt(est.total)}</span>
+        </div>
+        <div className="flex justify-between text-slate-700">
+          <span>Indicative annual (×12)</span><span className="font-medium">{fmt(est.total * 12)}</span>
+        </div>
+      </div>
+      <p className="text-xs text-slate-500 mt-3">
+        Actual spend varies by region, discounts, reservations, networking, cross-AZ data transfer, support, Datadog commercial terms, and public price changes. Multi-AZ Postgres modeled as ~2× single-node illustrative compute.
+      </p>
+    </div>
+  );
+}
+
+function Field({ label, hint, children }) {
+  return (
+    <div>
+      <div className="flex justify-between items-baseline mb-1">
+        <label className="text-sm font-medium text-slate-700">{label}</label>
+        {hint && <span className="text-xs text-slate-500">{hint}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Toggle({ options, value, onChange }) {
+  return (
+    <div className="inline-flex rounded-md border border-slate-300 overflow-hidden">
+      {options.map(o => (
+        <button type="button" key={o.k} onClick={() => onChange(o.k)}
+          className={`px-3 py-1.5 text-sm ${value === o.k ? "bg-purple-600 text-white" : "bg-white text-slate-700 hover:bg-slate-50"}`}>
+          {o.l}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Stat({ label, value, hint }) {
+  return (
+    <div className="bg-slate-50 rounded-md p-3">
+      <div className="text-xs text-slate-600 uppercase tracking-wide">{label}</div>
+      <div className="text-2xl font-semibold text-slate-900">{value}</div>
+      {hint && <div className="text-xs text-slate-500 mt-0.5">{hint}</div>}
+    </div>
+  );
+}
+
+function ComponentCard({ title, subtitle, children }) {
+  return (
+    <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-5">
+      <div className="mb-3">
+        <h3 className="text-base font-semibold text-slate-900">{title}</h3>
+        <p className="text-xs text-slate-500">{subtitle}</p>
+      </div>
+      <div className="space-y-1.5">{children}</div>
+    </div>
+  );
+}
+
+function Row({ label, value }) {
+  return (
+    <div className="flex justify-between text-sm py-1 border-b border-slate-100 last:border-0">
+      <span className="text-slate-600">{label}</span>
+      <span className="text-slate-900 font-medium text-right">{value}</span>
+    </div>
+  );
+}
+
+function SummaryBlock({ sizing, inputs, cloud, audience }) {
+  const text = generateSummaryPlainText(sizing, inputs, cloud, audience);
+  const [copied, setCopied] = React.useState(false);
+  const copy = () => {
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+  const customer = inputs.customerName || "[Customer]";
+  const cloudInfo = CLOUD_INSTANCES[cloud];
+  const postureInfo = POSTURE[inputs.posture];
+  const postgres = sizing.isLargeCluster ? cloudInfo.postgresLarge : cloudInfo.postgresSmall;
+  const docHref = "https://docs.datadoghq.com/byoc-logs/operate/sizing/";
+  const gh = "https://github.com/DataDog/helm-charts";
+
+  return (
+    <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-5 avoid-break">
+      <h3 className="text-base font-semibold text-slate-900 mb-2">Written summary ({audience === "internal" ? "internal" : "customer-facing"})</h3>
+      <div className="flex justify-end mb-3 no-print">
+        <button type="button" onClick={copy} className="px-3 py-1.5 text-sm bg-slate-100 hover:bg-slate-200 rounded-md">
+          {copied ? "Copied!" : "Copy plain text"}
+        </button>
+      </div>
+      <div className="max-w-none text-sm leading-relaxed">
+        {audience === "customer" ? (
+          <div className="space-y-4 text-slate-800">
+            <h2 className="text-lg font-semibold text-slate-900">BYOC Logs Cluster Sizing — {customer}</h2>
+            <p>Recommended cluster for <strong>{inputs.dailyTB} TB/day</strong> of log volume:</p>
+            <ul className="list-disc pl-5 space-y-2">
+              <li><strong>Indexers:</strong> {sizing.indexerPodCount} pods (Helm: {sizing.indexerTier.name}) — {cloudInfo.indexers[sizing.indexerTier.name]}</li>
+              <li><strong>Searchers:</strong> {sizing.searcherPodCount} pods (Helm: {sizing.searcherTier.name}) — {cloudInfo.indexers[sizing.searcherTier.name]} <em className="text-slate-600">(starting point; monitor and adjust.)</em></li>
+              <li><strong>Supporting services:</strong> {sizing.overheadVcpu} vCPU / {sizing.overheadRam} GB RAM</li>
+              <li><strong>PostgreSQL:</strong> {postgres}, Multi-AZ</li>
+              <li><strong>Object storage:</strong> ~{sizing.objectStorageTB.toFixed(1)} TB at {inputs.retentionDays}-day retention{" "}
+                ({inputs.compressionRatio > 0 ? (1 / inputs.compressionRatio).toFixed(1) : "—"}× compression assumed)</li>
+            </ul>
+            <p><strong>Totals:</strong> {sizing.totalVcpu} vCPU / {sizing.totalRam} GB RAM; {sizing.totalDisk} GB network-attached SSD for indexers.</p>
+            {inputs.framing === "capacity_headroom" && (
+              <p className="text-slate-700">Indexer capacity provides ~{sizing.headroomFactor.toFixed(1)}× headroom over sustained ingestion ({sizing.sustainedMBs.toFixed(0)} MB/s → {sizing.indexerCapacityMBs.toFixed(0)} MB/s).</p>
+            )}
+            {sizing.highScale && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-amber-900">
+                <strong>High-scale regime:</strong> engage Datadog architects before finalizing; consider multi-cluster sharding and dedicated searcher pools.
+              </div>
+            )}
+            <p>Reference: <a href={docHref} className="text-purple-600 underline" target="_blank" rel="noreferrer">BYOC Logs sizing documentation</a></p>
+          </div>
+        ) : (
+          <div className="space-y-4 text-slate-800">
+            <h2 className="text-lg font-semibold text-slate-900">BYOC Logs Cluster Sizing — {customer} <span className="text-purple-700">[INTERNAL]</span></h2>
+            <section>
+              <h3 className="text-sm font-semibold text-slate-900 uppercase tracking-wide">Inputs</h3>
+              <ul className="list-disc pl-5 mt-1 space-y-1">
+                <li>Daily volume: {inputs.dailyTB} TB/day → {sizing.sustainedMBs.toFixed(1)} MB/s sustained</li>
+                {inputs.framing === "input_padding" ? (
+                  <>
+                    <li>Peak: {inputs.peakMultiplier}× → {sizing.peakMBs.toFixed(1)} MB/s</li>
+                    <li>Posture: {postureInfo.label} ({postureInfo.multiplier}×)</li>
+                  </>
+                ) : (
+                  <li>Posture: {postureInfo.label} ({postureInfo.multiplier}× baseline on sustained)</li>
+                )}
+                <li>Query: {QUERY_PROFILE[inputs.queryProfile].label}</li>
+                <li>Cloud: {cloudInfo.label}</li>
+                <li>Retention {inputs.retentionDays} d, compression ratio {inputs.compressionRatio}</li>
+                <li>Framing: {inputs.framing === "capacity_headroom" ? "Capacity-headroom" : "Input-padding"}</li>
+              </ul>
+            </section>
+            <section>
+              <h3 className="text-sm font-semibold text-slate-900 uppercase tracking-wide">Math</h3>
+              {inputs.framing === "capacity_headroom" ? (
+                <ul className="list-disc pl-5 mt-1 space-y-1">
+                  <li>Sized against sustained {sizing.sustainedMBs.toFixed(1)} MB/s (not peak in this framing)</li>
+                  <li>Indexer throughput pods: {sizing.indexerThroughputPods} × {sizing.indexerTier.name}</li>
+                  <li>Capacity: {sizing.indexerThroughputPods} × {sizing.indexerTier.vcpu} × 5 = {sizing.indexerCapacityMBs.toFixed(0)} MB/s; headroom {sizing.headroomFactor.toFixed(2)}× sustained</li>
+                  <li>+1 N+1 indexer → {sizing.indexerPodCount} total indexer pods</li>
+                </ul>
+              ) : (
+                <ul className="list-disc pl-5 mt-1 space-y-1">
+                  <li>Peak {sizing.peakMBs.toFixed(1)} MB/s; raw indexer vCPU {sizing.rawIndexerVcpus.toFixed(2)}; after posture {sizing.sizedIndexerVcpus.toFixed(2)} vCPU</li>
+                  <li>Indexer pods: {sizing.indexerPodCount} × {sizing.indexerTier.name} (incl. N+1)</li>
+                </ul>
+              )}
+              <p className="mt-2 text-slate-700">Searchers: {sizing.sizedSearcherVcpus.toFixed(2)} vCPU baseline → {sizing.searcherPodCount} × {sizing.searcherTier.name}. Real-world often 0.5–1× indexer pods once observed.</p>
+            </section>
+            <section>
+              <h3 className="text-sm font-semibold text-slate-900 uppercase tracking-wide">Recommendation</h3>
+              <ul className="list-disc pl-5 mt-1 space-y-1">
+                <li>Indexers: {sizing.indexerPodCount} × {cloudInfo.indexers[sizing.indexerTier.name]} ({sizing.indexerTotalVcpu} vCPU / {sizing.indexerTotalRam} GB)</li>
+                <li>Searchers: {sizing.searcherPodCount} × {cloudInfo.indexers[sizing.searcherTier.name]} ({sizing.searcherTotalVcpu} vCPU / {sizing.searcherTotalRam} GB) — starting point</li>
+                <li>Postgres: {postgres}{sizing.isLargeCluster ? " (scaled)" : ""} Multi-AZ</li>
+                <li>Indexer disk: {sizing.totalDisk} GB — {cloudInfo.disk}</li>
+              </ul>
+            </section>
+            <section>
+              <h3 className="text-sm font-semibold text-slate-900 uppercase tracking-wide">Helm chart references</h3>
+              <ul className="list-disc pl-5 mt-1 text-purple-700">
+                <li><a href={`${gh}/blob/main/charts/cloudprem/values.yaml#L299`} className="underline" target="_blank" rel="noreferrer">Indexers (values.yaml)</a></li>
+                <li><a href={`${gh}/blob/main/charts/cloudprem/values.yaml#L153`} className="underline" target="_blank" rel="noreferrer">Searchers</a></li>
+                <li><a href={`${gh}/blob/main/charts/cloudprem/values.yaml#L538`} className="underline" target="_blank" rel="noreferrer">Control Plane</a></li>
+                <li><a href={`${gh}/blob/main/charts/cloudprem/sizing-map.yaml`} className="underline" target="_blank" rel="noreferrer">sizing-map.yaml</a></li>
+                <li><a href={`${gh}/tree/main/charts/cloudprem`} className="underline" target="_blank" rel="noreferrer">cloudprem chart</a></li>
+              </ul>
+            </section>
+            <section>
+              <h3 className="text-sm font-semibold text-slate-900 uppercase tracking-wide">Risks &amp; gotchas</h3>
+              <ul className="list-disc pl-5 mt-1 space-y-1">
+                {sizing.highScale && <li><strong>High-scale:</strong> architect engagement; sharding / searcher pools / storage tiering.</li>}
+                {inputs.queryProfile === "aggregation" && <li>Aggregation-heavy — may need more searcher RAM under load.</li>}
+                {inputs.posture === "lean" && <li>Lean posture — limited headroom if volume grows.</li>}
+                <li>Searcher overspend risk — position as start + monitor.</li>
+                <li>WAL / disk: avoid ephemeral SSD for indexer WAL unless risk accepted.</li>
+                <li>Cross-AZ egress can dominate hidden cost.</li>
+              </ul>
+            </section>
+            <p><a href={docHref} className="text-purple-600 underline" target="_blank" rel="noreferrer">Sizing documentation</a></p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+(function mount() {
+  var el = document.getElementById("root");
+  if (!el) return;
+  try {
+    if (typeof ReactDOM !== "undefined" && ReactDOM.createRoot) {
+      ReactDOM.createRoot(el).render(React.createElement(App));
+    } else if (typeof ReactDOM !== "undefined" && ReactDOM.render) {
+      ReactDOM.render(React.createElement(App), el);
+    } else {
+      el.textContent = "ReactDOM not loaded. Check network and script order (react, react-dom, babel).";
+    }
+  } catch (err) {
+    el.textContent = "";
+    var pre = document.createElement("pre");
+    pre.style.cssText = "padding:16px;font-family:monospace;color:#b91c1c;background:#fef2f2;border-radius:8px;white-space:pre-wrap;";
+    pre.textContent = "Calculator failed to render:\n\n" + String((err && err.stack) || err);
+    el.appendChild(pre);
+    if (typeof console !== "undefined" && console.error) console.error(err);
+  }
+})();
+</script>
+</body>
+</html>
